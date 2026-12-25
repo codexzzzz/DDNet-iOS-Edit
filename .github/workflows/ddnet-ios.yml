@@ -5,6 +5,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ddnet-ios-build
+  cancel-in-progress: true
 jobs:
   ios:
     runs-on: macos-26
@@ -66,7 +69,7 @@ jobs:
 
       - name: Compile native iOS client
         working-directory: ddnet
-        run: scripts/ios/cmake_ios.sh device DDNet org.ddnet.client.edit Release build-ios-device
+        run: scripts/ios/cmake_ios.sh device DDNet org.ddnet.client Release build-ios-device
 
       - name: Validate and package device IPA
         working-directory: ddnet
@@ -76,7 +79,7 @@ jobs:
           app=build-ios-device/Release-iphoneos/DDNet.app
           test -x "$app/DDNet"
           plutil -lint "$app/Info.plist"
-          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")" = org.ddnet.client.edit
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")" = org.ddnet.client
           test "$(lipo -archs "$app/DDNet")" = arm64
           xcrun vtool -show-build "$app/DDNet" | tee "$RUNNER_TEMP/build-platform.txt"
           grep -E 'platform[[:space:]]+IOS$' "$RUNNER_TEMP/build-platform.txt"
