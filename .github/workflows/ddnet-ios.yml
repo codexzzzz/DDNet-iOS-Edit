@@ -1,0 +1,99 @@
+name: Build DDNet iOS (unsigned)
+on:
+  push:
+    paths: ['.github/workflows/ddnet-ios.yml', 'patches/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      DDNET_SHA: 6466729c5a6f679b2fe46f20e722ef4b710185b5
+      CARGO_HTTP_MULTIPLEXING: 'false'
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Fetch pinned DDNet source without original music or maps
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init ddnet
+          git -C ddnet remote add origin https://github.com/ddnet/ddnet.git
+          git -C ddnet config remote.origin.promisor true
+          git -C ddnet config remote.origin.partialclonefilter blob:none
+          git -C ddnet -c protocol.version=2 fetch --depth=1 --filter=blob:none --no-tags origin "$DDNET_SHA"
+          git -C ddnet sparse-checkout set --no-cone '/*' '!/data/audio/music_menu.wv' '!*.map' '!*.demo' '!*.wav' '!*.mp3' '!*.ogg' '!*.opus' '!*.flac' '!*.aac' '!*.m4a' '!*.mid' '!*.midi' '!*.mp4' '!*.webm'
+          git -C ddnet checkout --detach "$DDNET_SHA"
+          test "$(git -C ddnet rev-parse HEAD)" = "$DDNET_SHA"
+          git -C ddnet ls-tree -r HEAD | awk '$2=="blob" && $0 ~ /(music_menu[.]wv|[.]map)$/ {print $3}' | while read -r oid; do
+            if git -C ddnet --no-lazy-fetch cat-file -e "$oid" 2>/dev/null; then
+              echo 'Excluded original blob unexpectedly present' >&2; exit 1
+            fi
+          done
+          test ! -e ddnet/data/audio/music_menu.wv
+          test -z "$(find ddnet/data -name '*.map' -print -quit)"
+          LIB_SHA=$(git -C ddnet ls-tree HEAD ddnet-libs | awk '{print $3}')
+          test "$LIB_SHA" = 2247ce105f6efc7a75dba898bfe9734eee2aab5a
+          git -C ddnet submodule update --init --depth 1 ddnet-libs
+          echo 'GIT_NO_LAZY_FETCH=1' >> "$GITHUB_ENV"
+
+      - name: Apply editor and prepare iOS project
+        working-directory: ddnet
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_26.2.app/Contents/Developer
+          xcodebuild -version
+          rustup target add aarch64-apple-ios
+          command -v ffmpeg || brew install ffmpeg
+          ffmpeg -nostdin -y -loglevel error -f lavfi -i anullsrc=r=44100:cl=mono -t 0.25 -c:a wavpack data/audio/music_menu.wv
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('CMakeLists.txt')
+          s = p.read_text()
+          marker = 'set_glob(DATA GLOB_RECURSE'
+          assert s.count(marker) == 1
+          p.write_text(s.replace(marker, 'list(FILTER EXPECTED_DATA EXCLUDE REGEX "[.]map$")\n' + marker))
+          lang = Path('data/languages/russian.txt')
+          if lang.is_file():
+              with lang.open('a', encoding='utf-8') as f:
+                  f.write('\nDrag a button. Use -/+ to resize.\n== Перетаскивай кнопку. -/+ меняют размер.\n')
+          PY
+          git apply --check "$GITHUB_WORKSPACE/patches/editor.patch"
+          git apply "$GITHUB_WORKSPACE/patches/editor.patch"
+
+      - name: Compile native iOS client
+        working-directory: ddnet
+        run: scripts/ios/cmake_ios.sh device DDNet org.ddnet.client.edit Release build-ios-device
+
+      - name: Validate and package device IPA
+        working-directory: ddnet
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=build-ios-device/Release-iphoneos/DDNet.app
+          test -x "$app/DDNet"
+          plutil -lint "$app/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")" = org.ddnet.client.edit
+          test "$(lipo -archs "$app/DDNet")" = arm64
+          xcrun vtool -show-build "$app/DDNet" | tee "$RUNNER_TEMP/build-platform.txt"
+          grep -E 'platform[[:space:]]+IOS$' "$RUNNER_TEMP/build-platform.txt"
+          test -s "$app/data/touch_controls.json"
+          test ! -e "$app/embedded.mobileprovision"
+          test -z "$(find "$app/data" -name '*.map' -print -quit)"
+          cp license.txt "$app/LICENSE.txt"
+          mkdir -p staging/Payload "$GITHUB_WORKSPACE/artifacts"
+          cp -R "$app" staging/Payload/DDNet.app
+          (cd staging && zip -qry "$GITHUB_WORKSPACE/artifacts/DDNet-Edit-unsigned.ipa" Payload)
+          unzip -t "$GITHUB_WORKSPACE/artifacts/DDNet-Edit-unsigned.ipa"
+          (cd "$GITHUB_WORKSPACE/artifacts" && shasum -a 256 *.ipa > SHA256.txt)
+          printf '%s\n' 'Unofficial DDNet iOS Edit' "$DDNET_SHA" 'Unsigned iOS arm64. Bundled maps omitted; original menu music replaced with silence.' > "$GITHUB_WORKSPACE/artifacts/BUILD.txt"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: DDNet-iOS-Edit
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
