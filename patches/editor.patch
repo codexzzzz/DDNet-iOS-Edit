@@ -1,0 +1,304 @@
+--- a/src/game/client/components/touch_controls.h
++++ b/src/game/client/components/touch_controls.h
+@@ -584,6 +584,24 @@
+ 	 * Whether there are changes to the current configuration in editing mode.
+ 	 */
+ 	bool m_EditingChanges = false;
++
++	// Unofficial iOS quick touch-layout editor.
++	bool m_QuickEditing = false;
++	bool m_QuickWaitRelease = false;
++	bool m_QuickOldEditingChanges = false;
++	int m_QuickSelected = -1;
++	std::optional<IInput::CTouchFinger> m_QuickDrag;
++	std::vector<IInput::CTouchFinger> m_vQuickFingers;
++	vec2 m_QuickDragOrigin;
++	CUnitRect m_QuickRectOrigin{};
++	std::string m_QuickBackup;
++	const char *m_pQuickStatus = nullptr;
++	CUIRect QuickEditRect() const;
++	CUIRect QuickToolRect(int Index) const;
++	bool UpdateQuickEditor(const std::vector<IInput::CTouchFingerState> &vFingers);
++	void RenderQuickEditor();
++	void CancelQuickEditor();
++	void SetQuickRect(CUnitRect Rect);
+ 
+ 	void InitVisibilityFunctions();
+ 	int NextActiveAction(int Action) const;
+--- a/src/game/client/components/touch_controls.cpp
++++ b/src/game/client/components/touch_controls.cpp
+@@ -780,12 +780,16 @@
+ 
+ void CTouchControls::OnReset()
+ {
++	CancelQuickEditor();
++	m_QuickWaitRelease = false;
++	m_vQuickFingers.clear();
+ 	ResetButtons();
+ 	m_EditingActive = false;
+ }
+ 
+ void CTouchControls::OnWindowResize()
+ {
++	m_QuickDrag.reset();
+ 	ResetButtons();
+ 	for(CTouchButton &TouchButton : m_vTouchButtons)
+ 	{
+@@ -795,6 +799,8 @@
+ 
+ bool CTouchControls::OnTouchState(std::vector<IInput::CTouchFingerState> &vTouchFingerStates)
+ {
++	if(!g_Config.m_ClTouchControls || Client()->State() != IClient::STATE_ONLINE || GameClient()->m_Menus.IsActive() || GameClient()->m_GameConsole.IsActive() || GameClient()->m_Chat.IsActive() || GameClient()->m_Emoticon.IsActive() || GameClient()->m_Spectator.IsActive() || m_PreviewAllButtons || m_EditingActive)
++		CancelQuickEditor();
+ 	if(!g_Config.m_ClTouchControls)
+ 		return false;
+ 	if(Client()->State() != IClient::STATE_ONLINE && Client()->State() != IClient::STATE_DEMOPLAYBACK)
+@@ -810,6 +816,13 @@
+ 		return false;
+ 	}
+ 
++#if defined(CONF_PLATFORM_IOS)
++	if(!m_EditingActive && Client()->State() == IClient::STATE_ONLINE && UpdateQuickEditor(vTouchFingerStates))
++	{
++		vTouchFingerStates.clear();
++		return true;
++	}
++#endif
+ 	if(m_EditingActive)
+ 		UpdateButtonsEditor(vTouchFingerStates);
+ 	else
+@@ -834,6 +847,11 @@
+ 	const vec2 ScreenSize = CalculateScreenSize();
+ 	Graphics()->MapScreenToSize(ScreenSize.x, ScreenSize.y);
+ 
++	if(m_QuickEditing && !GameClient()->m_Menus.IsActive() && !GameClient()->m_GameConsole.IsActive())
++	{
++		RenderQuickEditor();
++		return;
++	}
+ 	if(m_EditingActive)
+ 	{
+ 		RenderButtonsEditor();
+@@ -844,6 +862,222 @@
+ 	m_pSampleButton = nullptr;
+ 	m_UnsavedChanges = false;
+ 	RenderButtonsGame();
++#if defined(CONF_PLATFORM_IOS)
++	if(Client()->State() == IClient::STATE_ONLINE && !GameClient()->m_Menus.IsActive() && !GameClient()->m_GameConsole.IsActive())
++		RenderQuickEditor();
++#endif
++}
++
++
++CUIRect CTouchControls::QuickEditRect() const
++{
++	const vec2 Size = CalculateScreenSize();
++	return {Size.x * 0.58f, Size.y * 0.02f, Size.x * 0.17f, Size.y * 0.12f};
++}
++
++CUIRect CTouchControls::QuickToolRect(int Index) const
++{
++	const vec2 Size = CalculateScreenSize();
++	return {Size.x * (0.41f + Index * 0.068f), Size.y * 0.86f, Size.x * 0.065f, Size.y * 0.12f};
++}
++
++void CTouchControls::CancelQuickEditor()
++{
++	if(!m_QuickEditing)
++		return;
++	ParseConfiguration(m_QuickBackup.data(), (unsigned)m_QuickBackup.size());
++	m_EditingChanges = m_QuickOldEditingChanges;
++	m_QuickEditing = false;
++	m_QuickWaitRelease = true;
++	m_QuickSelected = -1;
++	m_QuickDrag.reset();
++	m_QuickBackup.clear();
++	m_pQuickStatus = nullptr;
++}
++
++void CTouchControls::SetQuickRect(CUnitRect Rect)
++{
++	if(m_QuickSelected < 0 || (size_t)m_QuickSelected >= m_vTouchButtons.size())
++		return;
++	CTouchButton &Button = m_vTouchButtons[m_QuickSelected];
++	Rect.m_W = std::clamp(Rect.m_W, BUTTON_SIZE_MINIMUM, BUTTON_SIZE_MAXIMUM);
++	Rect.m_H = std::clamp(Rect.m_H, BUTTON_SIZE_MINIMUM, BUTTON_SIZE_MAXIMUM);
++	Rect.m_X = std::clamp(Rect.m_X, 0, BUTTON_SIZE_SCALE - Rect.m_W);
++	Rect.m_Y = std::clamp(Rect.m_Y, 0, BUTTON_SIZE_SCALE - Rect.m_H);
++	const CUnitRect Hitbox = CalculateHitbox(Rect, Button.m_Shape);
++	bool Overlap = Hitbox.IsOverlap({580000, 20000, 170000, 120000}) || Hitbox.IsOverlap({410000, 860000, 337000, 120000});
++	for(const auto &Other : m_vTouchButtons)
++		if(&Other != &Button && Other.IsVisible() && Hitbox.IsOverlap(CalculateHitbox(Other.m_UnitRect, Other.m_Shape)))
++			Overlap = true;
++	if(Overlap)
++	{
++		m_pQuickStatus = Localize("No space for button");
++		return;
++	}
++	Button.m_UnitRect = Rect;
++	Button.UpdateScreenFromUnitRect();
++	m_pQuickStatus = nullptr;
++}
++
++bool CTouchControls::UpdateQuickEditor(const std::vector<IInput::CTouchFingerState> &vFingers)
++{
++	auto vOldFingers = std::move(m_vQuickFingers);
++	m_vQuickFingers.clear();
++	for(const auto &Finger : vFingers)
++		m_vQuickFingers.push_back(Finger.m_Finger);
++	if(m_QuickWaitRelease)
++	{
++		if(vFingers.empty())
++			m_QuickWaitRelease = false;
++		return true;
++	}
++	const vec2 Screen = CalculateScreenSize();
++	const auto Fresh = [&](const auto &Finger) { return std::find(vOldFingers.begin(), vOldFingers.end(), Finger.m_Finger) == vOldFingers.end(); };
++	if(!m_QuickEditing)
++	{
++		const auto Edit = std::find_if(vFingers.begin(), vFingers.end(), [&](const auto &Finger) { return Fresh(Finger) && QuickEditRect().Inside(Finger.m_Position * Screen); });
++		if(Edit == vFingers.end())
++			return false;
++		for(auto &Button : m_vTouchButtons)
++			Button.m_pBehavior->SetInactive(false);
++		for(int Action = ACTION_FIRE; Action < NUM_ACTIONS; ++Action)
++			if(m_aDirectTouchActionStates[Action].m_Active)
++				Console()->ExecuteLineStroked(false, ACTION_COMMANDS[Action], IConsole::CLIENT_ID_UNSPECIFIED);
++		ResetButtons();
++		CJsonStringWriter Writer;
++		WriteConfiguration(&Writer);
++		m_QuickBackup = Writer.GetOutputString();
++		m_QuickOldEditingChanges = m_EditingChanges;
++		m_QuickEditing = true;
++		m_QuickSelected = -1;
++		m_QuickWaitRelease = true;
++		return true;
++	}
++
++	for(auto &Button : m_vTouchButtons)
++	{
++		Button.UpdateVisibilityGame();
++		Button.UpdateScreenFromUnitRect();
++	}
++	if(m_QuickDrag.has_value())
++	{
++		const auto Active = std::find_if(vFingers.begin(), vFingers.end(), [&](const auto &Finger) { return Finger.m_Finger == m_QuickDrag.value(); });
++		if(Active != vFingers.end())
++		{
++			CUnitRect Rect = m_QuickRectOrigin;
++			const vec2 Delta = (Active->m_Position - m_QuickDragOrigin) * (float)BUTTON_SIZE_SCALE;
++			Rect.m_X += (int)Delta.x;
++			Rect.m_Y += (int)Delta.y;
++			SetQuickRect(Rect);
++			return true;
++		}
++		m_QuickDrag.reset();
++	}
++	const auto Finger = std::find_if(vFingers.begin(), vFingers.end(), Fresh);
++	if(Finger == vFingers.end())
++		return true;
++	const vec2 Point = Finger->m_Position * Screen;
++	for(int Index = 0; Index < 5; ++Index)
++	{
++		if(!QuickToolRect(Index).Inside(Point))
++			continue;
++		if(Index == 0 || Index == 1)
++		{
++			if(m_QuickSelected >= 0 && (size_t)m_QuickSelected < m_vTouchButtons.size())
++			{
++				CUnitRect Rect = m_vTouchButtons[m_QuickSelected].m_UnitRect;
++				const int W = std::clamp(Rect.m_W + (Index == 0 ? -15000 : 15000), BUTTON_SIZE_MINIMUM, BUTTON_SIZE_MAXIMUM);
++				const int H = std::clamp(Rect.m_H + (Index == 0 ? -15000 : 15000), BUTTON_SIZE_MINIMUM, BUTTON_SIZE_MAXIMUM);
++				Rect.m_X += (Rect.m_W - W) / 2;
++				Rect.m_Y += (Rect.m_H - H) / 2;
++				Rect.m_W = W;
++				Rect.m_H = H;
++				SetQuickRect(Rect);
++			}
++		}
++		else if(Index == 2)
++		{
++			m_QuickDrag.reset();
++			m_QuickSelected = -1;
++			bool Loaded = false;
++			for(int Type = IStorage::TYPE_SAVE + 1; Type < Storage()->NumPaths(); ++Type)
++				if(LoadConfigurationFromFile(Type))
++				{
++					Loaded = true;
++					break;
++				}
++			m_pQuickStatus = Loaded ? nullptr : Localize("Error loading touch controls");
++		}
++		else if(Index == 3)
++			CancelQuickEditor();
++		else if(SaveConfigurationToFile())
++		{
++			m_EditingChanges = false;
++			m_QuickEditing = false;
++			m_QuickSelected = -1;
++			m_QuickDrag.reset();
++			m_QuickBackup.clear();
++			m_pQuickStatus = nullptr;
++			m_QuickWaitRelease = true;
++		}
++		else
++			m_pQuickStatus = Localize("Error saving touch controls");
++		return true;
++	}
++	m_QuickSelected = -1;
++	for(size_t i = 0; i < m_vTouchButtons.size(); ++i)
++	{
++		auto &Button = m_vTouchButtons[i];
++		if(!Button.IsVisible() || !Button.IsInside(Point))
++			continue;
++		m_QuickSelected = (int)i;
++		m_QuickDrag = Finger->m_Finger;
++		m_QuickDragOrigin = Finger->m_Position;
++		m_QuickRectOrigin = Button.m_UnitRect;
++		m_pQuickStatus = nullptr;
++		break;
++	}
++	return true;
++}
++
++void CTouchControls::RenderQuickEditor()
++{
++	const auto Draw = [&](const CUIRect &Rect, const char *pText, ColorRGBA Color) {
++		Rect.Draw(Color, IGraphics::CORNER_ALL, 15.0f);
++		SLabelProperties Props;
++		Props.m_MaxWidth = Rect.w * 0.90f;
++		Ui()->DoLabel(&Rect, pText, 42.0f, TEXTALIGN_MC, Props);
++	};
++	const ColorRGBA Dark(0.07f, 0.13f, 0.19f, 0.94f), Blue(0.14f, 0.40f, 0.77f, 0.94f);
++	if(!m_QuickEditing)
++	{
++		Draw(QuickEditRect(), Localize("Edit"), Blue);
++		return;
++	}
++	for(size_t i = 0; i < m_vTouchButtons.size(); ++i)
++	{
++		auto &Button = m_vTouchButtons[i];
++		Button.UpdateVisibilityGame();
++		if(!Button.IsVisible())
++			continue;
++		Button.UpdateBackgroundCorners();
++		Button.UpdateScreenFromUnitRect();
++		if((int)i == m_QuickSelected)
++		{
++			const CUIRect &R = Button.m_ScreenRect;
++			const CUIRect Top{R.x, R.y, R.w, 4.0f}, Bottom{R.x, R.y + R.h - 4.0f, R.w, 4.0f};
++			const CUIRect Left{R.x, R.y, 4.0f, R.h}, Right{R.x + R.w - 4.0f, R.y, 4.0f, R.h};
++			for(const CUIRect &Edge : {Top, Bottom, Left, Right})
++				Edge.Draw(ColorRGBA(0.3f, 0.8f, 1.0f, 1.0f), IGraphics::CORNER_NONE, 0.0f);
++		}
++		Button.Render((int)i == m_QuickSelected);
++	}
++	const char *apNames[] = {"-", "+", Localize("Reset"), Localize("Cancel"), Localize("Save")};
++	for(int i = 0; i < 5; ++i)
++		Draw(QuickToolRect(i), apNames[i], i == 4 ? ColorRGBA(0.10f, 0.47f, 0.30f, 0.96f) : Dark);
++	const vec2 Size = CalculateScreenSize();
++	const CUIRect Hint{Size.x * 0.22f, Size.y * 0.25f, Size.x * 0.56f, Size.y * 0.10f};
++	Draw(Hint, m_pQuickStatus ? m_pQuickStatus : Localize("Drag a button. Use -/+ to resize."), Dark);
+ }
+ 
+ bool CTouchControls::LoadConfigurationFromFile(int StorageType)
